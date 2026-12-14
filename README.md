@@ -623,6 +623,11 @@ For the first deployment:
 1. Open **Actions -> Validate and deploy inference apps -> Run workflow**.
 2. Select the default branch and leave **bootstrap_only unchecked**. Approve
    production deployment if requested.
+   **warm_models** chooses which models are woken and verified afterwards: `all`
+   (default), `none`, or aliases such as `qwen4-35b-a3b`. Every model is still
+   deployed and keeps its route; an unwarmed one stays asleep until its first request,
+   but nothing proves it loads. Each warmed model costs its load time plus a 10-minute
+   idle cooldown, roughly $1.80 per A100 model and $0.45 for the T4.
 3. The run creates the registry/storage/identity, transfers and verifies the
    pinned 4-bit models, builds the gateway, and deploys the gateway and one app per
    enabled model.

@@ -10,6 +10,11 @@ on:
         type: boolean
         default: false
         required: true
+      warm_models:
+        description: Models to warm and verify after deploying (all, none, or comma-separated aliases). Unwarmed models stay asleep until first use.
+        type: string
+        default: all
+        required: false
 
 permissions:
   contents: read
@@ -308,9 +313,23 @@ jobs:
           GATEWAY_API_KEY: ${{ secrets.GATEWAY_API_KEY }}
           # Up to the 20-minute startup window; warmup returns as soon as a model is ready.
           GATEWAY_WARMUP_TIMEOUT_MS: '1200000'
+          WARM_MODELS: ${{ inputs.warm_models }}
         run: |
+          $deployments = @($env:MODEL_DEPLOYMENTS -split ',')
+          $requested = if ([string]::IsNullOrWhiteSpace($env:WARM_MODELS)) { 'all' } else { $env:WARM_MODELS.Trim() }
+          if ($requested -eq 'all') {
+            $selected = $deployments
+          } elseif ($requested -eq 'none') {
+            $selected = @()
+          } else {
+            $aliases = @($requested -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+            $deployed = @($deployments | ForEach-Object { ($_ -split '=', 2)[0] })
+            $unknown = @($aliases | Where-Object { $_ -notin $deployed })
+            if ($unknown.Count -gt 0) { throw "warm_models names models that were not deployed: $($unknown -join ', '). Deployed: $($deployed -join ', ')" }
+            $selected = @($deployments | Where-Object { ($_ -split '=', 2)[0] -in $aliases })
+          }
           # One model at a time, so only one GPU is waking at once.
-          foreach ($deployment in $env:MODEL_DEPLOYMENTS -split ',') {
+          foreach ($deployment in $selected) {
             $alias, $appName = $deployment -split '=', 2
             $env:GATEWAY_MODEL = $alias
             node .\scripts\warmup.mjs
@@ -319,6 +338,9 @@ jobs:
             & .\scripts\verify-model-ready.ps1 -ResourceGroup $env:AZURE_RESOURCE_GROUP -AppName $appName -Revision "$appName--$env:DEPLOYMENT_REVISION" -TimeoutSeconds 180
             "Model $alias ($appName): authenticated health and the exact deployed revision are healthy." >> $env:GITHUB_STEP_SUMMARY
           }
+          foreach ($deployment in $deployments | Where-Object { $_ -notin $selected }) {
+            "Model $(($deployment -split '=', 2)[0]): deployed but **not warmed or verified** (warm_models). It loads on first use." >> $env:GITHUB_STEP_SUMMARY
+          }
           "### Model startup verified" >> $env:GITHUB_STEP_SUMMARY
           "No inference was generated." >> $env:GITHUB_STEP_SUMMARY
-          "GPU startup and each model's 10-minute idle cooldown are billable. Minimum replicas remain zero." >> $env:GITHUB_STEP_SUMMARY
+          "GPU startup and each warmed model's 10-minute idle cooldown are billable. Minimum replicas remain zero." >> $env:GITHUB_STEP_SUMMARY
