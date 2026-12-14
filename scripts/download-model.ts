@@ -14,10 +14,25 @@ export interface ModelFile {
   sizeBytes: number;
   sha256: string;
 }
-export interface ModelManifest extends ModelFile {
+export type GpuType = "a100" | "t4";
+export interface CatalogModel {
+  alias: string;
+  appName: string;
+  gpu: GpuType;
   contextTokens: number;
-  mtp: ModelFile;
+  gpuLayers: string;
+  /** All files the model needs; llama.cpp loads the first and finds later split shards beside it. */
+  files: ModelFile[];
+  /** Separate MTP draft head, or undefined when the head is built into the model files. */
+  mtpFile?: ModelFile;
+  mtpDraftTokens?: number;
 }
+
+/** Each GPU type is deployed only when its workload profile name is configured. */
+export const GPU_PROFILE_VARIABLES: Record<GpuType, string> = {
+  a100: "GPU_PROFILE_NAME",
+  t4: "T4_GPU_PROFILE_NAME",
+};
 
 interface Properties {
   size: number;
@@ -35,44 +50,95 @@ export interface ModelStore {
 
 export class TransferError extends Error {}
 
-function isFileEntry(value: unknown): value is { fileName: string; sizeBytes: number; sha256: string } {
-  return !!value && typeof value === "object" &&
-    "fileName" in value && typeof value.fileName === "string" && /^[\w-][\w.-]*\.gguf$/.test(value.fileName) &&
-    "sizeBytes" in value && typeof value.sizeBytes === "number" &&
-    Number.isSafeInteger(value.sizeBytes) && value.sizeBytes >= 1 &&
-    "sha256" in value && typeof value.sha256 === "string" && /^[a-f0-9]{64}$/.test(value.sha256);
-}
-
 // Every segment starts with a word character, so "..", hidden names, and absolute paths are rejected.
 const SOURCE_PATH = /^(?:[\w-][\w.-]*\/)*[\w-][\w.-]*\.gguf$/;
 
-export function parseManifest(value: unknown): ModelManifest {
-  const invalid = () => new TransferError(
-    "Invalid model.json: require pinned revision, safe GGUF filenames, exact sizes/SHA-256 for the model and its MTP head, and valid context.",
-  );
-  if (!value || typeof value !== "object" ||
-    !("repository" in value) || typeof value.repository !== "string" ||
-    !/^[\w-]+\/[\w.-]+$/.test(value.repository) ||
-    !("revision" in value) || typeof value.revision !== "string" || !/^[a-f0-9]{40}$/.test(value.revision) ||
-    !isFileEntry(value) ||
-    !("contextTokens" in value) || typeof value.contextTokens !== "number" ||
-    !Number.isSafeInteger(value.contextTokens) || value.contextTokens < 1024 || value.contextTokens > 262144 ||
-    !("mtp" in value) || !isFileEntry(value.mtp) ||
-    !("sourcePath" in value.mtp) || typeof value.mtp.sourcePath !== "string" || !SOURCE_PATH.test(value.mtp.sourcePath) ||
-    value.mtp.sourcePath.split("/").at(-1) !== value.mtp.fileName ||
-    value.mtp.fileName === value.fileName
-  ) {
-    throw invalid();
+type Json = Record<string, unknown>;
+const isObject = (value: unknown): value is Json => !!value && typeof value === "object" && !Array.isArray(value);
+const isInteger = (value: unknown, min: number, max: number): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= min && value <= max;
+
+function parseFile(value: unknown, repository: string, revision: string): ModelFile | undefined {
+  if (!isObject(value) ||
+    typeof value.fileName !== "string" || !/^[\w-][\w.-]*\.gguf$/.test(value.fileName) ||
+    typeof value.sourcePath !== "string" || !SOURCE_PATH.test(value.sourcePath) ||
+    value.sourcePath.split("/").at(-1) !== value.fileName ||
+    !isInteger(value.sizeBytes, 1, Number.MAX_SAFE_INTEGER) ||
+    typeof value.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(value.sha256)) {
+    return undefined;
+  }
+  return {
+    repository, revision, fileName: value.fileName, sourcePath: value.sourcePath,
+    sizeBytes: value.sizeBytes, sha256: value.sha256,
+  };
+}
+
+function parseModel(value: unknown): CatalogModel | undefined {
+  if (!isObject(value) ||
+    typeof value.alias !== "string" || !/^[a-zA-Z0-9._-]{1,100}$/.test(value.alias) ||
+    // Container App names: lowercase letters, digits, and inner hyphens, at most 32 characters.
+    typeof value.appName !== "string" || !/^[a-z](?:[a-z0-9-]{0,30}[a-z0-9])?$/.test(value.appName) ||
+    value.appName.includes("--") ||
+    (value.gpu !== "a100" && value.gpu !== "t4") ||
+    typeof value.repository !== "string" || !/^[\w-]+\/[\w.-]+$/.test(value.repository) ||
+    typeof value.revision !== "string" || !/^[a-f0-9]{40}$/.test(value.revision) ||
+    !isInteger(value.contextTokens, 1024, 1_048_576) ||
+    typeof value.gpuLayers !== "string" || !/^(all|auto|\d{1,4})$/.test(value.gpuLayers) ||
+    !Array.isArray(value.files) || value.files.length < 1 || !isObject(value.mtp)) {
+    return undefined;
   }
   const { repository, revision } = value;
+  const files = value.files.map((file) => parseFile(file, repository, revision));
+  if (files.some((file) => !file)) return undefined;
+  const { mtp } = value;
+  let mtpFile: ModelFile | undefined;
+  if (mtp.builtin === true) {
+    if ("fileName" in mtp || "sourcePath" in mtp) return undefined;
+  } else {
+    mtpFile = parseFile(mtp, repository, revision);
+    if (!mtpFile) return undefined;
+  }
+  if (mtp.draftTokens !== undefined && !isInteger(mtp.draftTokens, 1, 16)) return undefined;
   return {
-    repository, revision, fileName: value.fileName, sourcePath: value.fileName,
-    sizeBytes: value.sizeBytes, sha256: value.sha256, contextTokens: value.contextTokens,
-    mtp: {
-      repository, revision, fileName: value.mtp.fileName, sourcePath: value.mtp.sourcePath,
-      sizeBytes: value.mtp.sizeBytes, sha256: value.mtp.sha256,
-    },
+    alias: value.alias, appName: value.appName, gpu: value.gpu, contextTokens: value.contextTokens,
+    gpuLayers: value.gpuLayers, files: files as ModelFile[],
+    ...(mtpFile ? { mtpFile } : {}),
+    ...(mtp.draftTokens !== undefined ? { mtpDraftTokens: mtp.draftTokens } : {}),
   };
+}
+
+export function parseCatalog(value: unknown): CatalogModel[] {
+  const invalid = () => new TransferError(
+    "Invalid models.json: each model needs a unique alias and app name, a100 or t4, a pinned revision, " +
+    "valid context and GPU layers, safe GGUF filenames with exact sizes/SHA-256, and an MTP file or builtin MTP.",
+  );
+  if (!isObject(value) || !Array.isArray(value.models) || value.models.length < 1) throw invalid();
+  const models = value.models.map(parseModel);
+  if (models.some((model) => !model)) throw invalid();
+  const parsed = models as CatalogModel[];
+  // The share is flat, so every file name must be unique across the whole catalog.
+  const names = parsed.flatMap((model) => [...model.files, ...(model.mtpFile ? [model.mtpFile] : [])])
+    .map((file) => file.fileName);
+  const aliases = parsed.map((model) => model.alias);
+  const apps = parsed.map((model) => model.appName);
+  if (new Set(names).size !== names.length || new Set(aliases).size !== aliases.length ||
+    new Set(apps).size !== apps.length) {
+    throw invalid();
+  }
+  return parsed;
+}
+
+/** Models whose GPU type has a configured workload profile, in catalog order. */
+export function enabledModels(catalog: CatalogModel[], env: NodeJS.ProcessEnv): CatalogModel[] {
+  const enabled = catalog.filter((model) => !!env[GPU_PROFILE_VARIABLES[model.gpu]]?.trim());
+  if (enabled.length === 0) {
+    throw new TransferError(`Set ${Object.values(GPU_PROFILE_VARIABLES).join(" and/or ")} to deploy at least one model.`);
+  }
+  return enabled;
+}
+
+export function filesToTransfer(models: CatalogModel[]): ModelFile[] {
+  return models.flatMap((model) => [...model.files, ...(model.mtpFile ? [model.mtpFile] : [])]);
 }
 
 function azureStore(account: string, key: string, signal: AbortSignal): ModelStore {
@@ -249,7 +315,7 @@ export async function ensureModel(
       }
     }
     if (offset !== manifest.sizeBytes || hash.digest("hex") !== manifest.sha256) {
-      throw new TransferError("Downloaded model size or SHA-256 does not match model.json; deployment blocked.");
+      throw new TransferError("Downloaded model size or SHA-256 does not match models.json; deployment blocked.");
     }
     // Never truncate/replace a final model that another deployment may be using.
     await store.rename(temporary, manifest.fileName, false);
@@ -262,7 +328,8 @@ export async function ensureModel(
 }
 
 async function main(): Promise<void> {
-  const manifest = parseManifest(JSON.parse(await readFile(new URL("../../model.json", import.meta.url), "utf8")));
+  const catalog = parseCatalog(JSON.parse(await readFile(new URL("../../models.json", import.meta.url), "utf8")));
+  const files = filesToTransfer(enabledModels(catalog, process.env));
   const account = process.env.STORAGE_ACCOUNT_NAME;
   const key = process.env.AZURE_STORAGE_KEY;
   if (!account || !/^[a-z0-9]{3,24}$/.test(account) || !key) {
@@ -282,11 +349,11 @@ async function main(): Promise<void> {
     const length = response.headers.get("content-length");
     if (length && Number(length) !== file.sizeBytes) {
       await response.body.cancel();
-      throw new TransferError("Model source Content-Length does not match model.json.");
+      throw new TransferError("Model source Content-Length does not match models.json.");
     }
     return response.body;
   };
-  for (const file of [manifest, manifest.mtp]) {
+  for (const file of files) {
     await ensureModel(file, store, openSource(file));
   }
 }

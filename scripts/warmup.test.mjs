@@ -6,7 +6,7 @@ import { warmup } from "./warmup.mjs";
 
 const key = "warmup-test-client-key-" + "a".repeat(32);
 
-async function fixture(t, handler) {
+async function fixture(t, handler, expectedBody = "{}") {
   const calls = [];
   const server = createServer((req, res) => {
     calls.push(req.url);
@@ -15,7 +15,7 @@ async function fixture(t, handler) {
     let body = "";
     req.on("data", (chunk) => { body += chunk; });
     req.on("end", () => {
-      assert.equal(body, "{}");
+      assert.equal(body, expectedBody);
       handler(res, calls.length);
     });
   });
@@ -67,5 +67,16 @@ test("invalid warmup configuration never contacts the gateway", async (t) => {
   await assert.rejects(warmup(app.base, "short"));
   await assert.rejects(warmup(`${app.base}?key=secret`, key));
   await assert.rejects(warmup(app.base, key, { timeoutMs: 0 }));
+  await assert.rejects(warmup(app.base, key, { timeoutMs: 1_200_001 }));
+  await assert.rejects(warmup(app.base, key, { model: "bad model" }));
   assert.equal(app.calls.length, 0);
+});
+
+test("warmup names the model so only that GPU wakes", async (t) => {
+  const app = await fixture(t, (res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end('{"status":"ready"}');
+  }, '{"model":"qwen4-35b-a3b"}');
+  await warmup(app.base, key, { model: "qwen4-35b-a3b" });
+  assert.deepEqual(app.calls, ["/warmup"]);
 });

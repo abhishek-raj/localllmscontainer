@@ -65,7 +65,8 @@ resource share 'Microsoft.Storage/storageAccounts/fileServices/shares@2023-05-01
   name: shareName
   properties: {
     enabledProtocols: 'SMB'
-    shareQuota: 64
+    // Standard file shares bill for used capacity, not quota; this leaves room for both catalog models.
+    shareQuota: 128
   }
 }
 

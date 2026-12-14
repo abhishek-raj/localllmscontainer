@@ -542,3 +542,119 @@ test("warmup errors and redirects fail explicitly without leaking backend inform
     assert.equal(app.calls(), 1);
   }
 });
+
+async function setupModels(t: TestContext, handlers: Record<string, RequestListener>) {
+  const calls: string[] = [];
+  const backends = [];
+  for (const [alias, handler] of Object.entries(handlers)) {
+    const server = createServer((req, res) => {
+      calls.push(`${alias} ${req.method} ${req.url}`);
+      handler(req, res);
+    });
+    backends.push({ alias, url: await listen(server) });
+    t.after(() => stop(server));
+  }
+  const config = {
+    ...loadConfig({ MODEL_BACKENDS: "placeholder=http://placeholder", GATEWAY_API_KEY: clientKey, BACKEND_API_KEY: backendKey }),
+    backends,
+  };
+  const events: Parameters<Logger>[0][] = [];
+  const gateway = createGateway(config, (event) => events.push(event));
+  const url = await listen(gateway);
+  t.after(() => stop(gateway));
+  const post = (model: string, extra: Record<string, unknown> = {}) => fetch(`${url}/v1/chat/completions`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${clientKey}`, "content-type": "application/json" },
+    body: JSON.stringify({ ...payload, ...extra, model }),
+  });
+  return { url, post, calls, events };
+}
+
+const json = (body: string): RequestListener => (_req, res) => {
+  res.setHeader("content-type", "application/json");
+  res.end(body);
+};
+
+test("requests are routed to the backend named by the model field", async (t) => {
+  const app = await setupModels(t, { "qwen3.8-27b": json('{"from":"a100"}'), "qwen4-35b-a3b": json('{"from":"t4"}') });
+  const first = await app.post("qwen4-35b-a3b");
+  assert.deepEqual(await first.json(), { from: "t4" });
+  const second = await app.post("qwen3.8-27b");
+  assert.deepEqual(await second.json(), { from: "a100" });
+  assert.deepEqual(app.calls, ["qwen4-35b-a3b POST /v1/chat/completions", "qwen3.8-27b POST /v1/chat/completions"]);
+  assert.deepEqual(app.events.map((event) => event.model), ["qwen4-35b-a3b", "qwen3.8-27b"]);
+
+  const listing = await fetch(`${app.url}/v1/models`, { headers: { authorization: `Bearer ${clientKey}` } });
+  assert.deepEqual((await listing.json()).data.map((model: { id: string }) => model.id), ["qwen3.8-27b", "qwen4-35b-a3b"]);
+
+  for (const model of ["unknown", ""]) {
+    const rejected = await app.post(model);
+    assert.equal(rejected.status, 400);
+    assert.match((await rejected.json()).error.message, /qwen3\.8-27b, qwen4-35b-a3b/);
+  }
+  assert.equal(app.calls.length, 2);
+});
+
+test("a busy model does not block requests to another model", async (t) => {
+  let finish: (() => void) | undefined;
+  const app = await setupModels(t, {
+    a: (_req, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write("data: first\n\n");
+      finish = () => res.end("data: [DONE]\n\n");
+    },
+    b: json("{}"),
+  });
+  const config = loadConfig({ BACKEND_URL: "http://x", GATEWAY_API_KEY: clientKey, BACKEND_API_KEY: backendKey });
+  assert.equal(config.maxConcurrentRequests, 1);
+  const first = await app.post("a");
+  const busy = await app.post("a");
+  assert.equal(busy.status, 429);
+  await busy.text();
+  const other = await app.post("b");
+  assert.equal(other.status, 200);
+  await other.text();
+  assert(finish);
+  finish();
+  await first.text();
+  const again = await app.post("a");
+  assert(finish);
+  finish();
+  assert.equal(again.status, 200);
+  await again.text();
+});
+
+test("warmup targets the first model by default or the named model only", async (t) => {
+  const healthy: RequestListener = (_req, res) => res.writeHead(200).end();
+  const app = await setupModels(t, { a: healthy, b: healthy });
+  const send = (body: string) => fetch(`${app.url}/warmup`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${clientKey}`, "content-type": "application/json" },
+    body,
+  });
+  for (const body of ["{}", '{"model":"b"}']) {
+    const response = await send(body);
+    assert.equal(response.status, 200);
+    await response.text();
+  }
+  assert.deepEqual(app.calls, ["a GET /health", "b GET /health"]);
+  for (const body of ['{"model":"c"}', '{"model":"b","target":"x"}', '{"model":1}']) {
+    const response = await send(body);
+    assert.equal(response.status, 400);
+    await response.text();
+  }
+  assert.equal(app.calls.length, 2);
+});
+
+test("multi-model backend configuration fails closed", () => {
+  const keys = { GATEWAY_API_KEY: clientKey, BACKEND_API_KEY: backendKey };
+  assert.deepEqual(loadConfig({ ...keys, MODEL_BACKENDS: "a=https://one.internal, b=http://two:8080" }).backends, [
+    { alias: "a", url: "https://one.internal" },
+    { alias: "b", url: "http://two:8080" },
+  ]);
+  for (const value of ["a", "=https://x", "a=https://x,a=https://y", "a=https://x/v1", "a=ftp://x", "a b=https://x", "a=not a url"]) {
+    assert.throws(() => loadConfig({ ...keys, MODEL_BACKENDS: value }), /MODEL_BACKENDS/, value);
+  }
+  assert.throws(() => loadConfig({ ...keys, MODEL_BACKENDS: "a=https://x", BACKEND_URL: "https://y" }), /not both/);
+  assert.throws(() => loadConfig(keys), /MODEL_BACKENDS or BACKEND_URL/);
+});

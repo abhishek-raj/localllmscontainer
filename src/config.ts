@@ -1,10 +1,16 @@
+export interface Backend {
+  alias: string;
+  url: string;
+}
+
 export interface Config {
   port: number;
-  backendUrl: string;
+  /** Routing table in catalog order; the first entry is the default warmup target. */
+  backends: Backend[];
   gatewayApiKey: string;
   backendApiKey: string;
-  modelAlias: string;
   maxBodyBytes: number;
+  /** Concurrent requests allowed per model backend. */
   maxConcurrentRequests: number;
   requestsPerMinute: number;
   maxOutputTokens: number;
@@ -35,23 +41,61 @@ function secret(env: NodeJS.ProcessEnv, name: string): string {
   return value;
 }
 
+function origin(text: string, name: string): string {
+  let url: URL;
+  try {
+    url = new URL(text);
+  } catch {
+    throw new Error(`${name} must be an HTTP(S) origin`);
+  }
+  if (
+    !["http:", "https:"].includes(url.protocol) ||
+    url.username || url.password || url.search || url.hash || url.pathname !== "/"
+  ) {
+    throw new Error(`${name} must be an HTTP(S) origin without credentials, path, query, or fragment`);
+  }
+  return url.origin;
+}
+
+function alias(text: string, name: string): string {
+  if (!/^[a-zA-Z0-9._-]{1,100}$/.test(text)) {
+    throw new Error(`${name} must be 1-100 letters, digits, dots, underscores, or hyphens`);
+  }
+  return text;
+}
+
+// MODEL_BACKENDS ("alias=https://host,alias=https://host") serves several models;
+// BACKEND_URL with MODEL_ALIAS remains the single-model form for local development.
+function backends(env: NodeJS.ProcessEnv): Backend[] {
+  if (env.MODEL_BACKENDS && env.BACKEND_URL) {
+    throw new Error("Set MODEL_BACKENDS or BACKEND_URL, not both");
+  }
+  if (env.MODEL_BACKENDS) {
+    const list = env.MODEL_BACKENDS.split(",").map((entry) => {
+      const separator = entry.indexOf("=");
+      if (separator < 1) throw new Error("MODEL_BACKENDS entries must be alias=origin");
+      return {
+        alias: alias(entry.slice(0, separator).trim(), "MODEL_BACKENDS alias"),
+        url: origin(entry.slice(separator + 1).trim(), "MODEL_BACKENDS origin"),
+      };
+    });
+    if (new Set(list.map((backend) => backend.alias)).size !== list.length) {
+      throw new Error("MODEL_BACKENDS aliases must be unique");
+    }
+    return list;
+  }
+  if (!env.BACKEND_URL) throw new Error("MODEL_BACKENDS or BACKEND_URL is required");
+  return [{
+    alias: alias(env.MODEL_ALIAS ?? "qwen3.8-27b", "MODEL_ALIAS"),
+    url: origin(env.BACKEND_URL, "BACKEND_URL"),
+  }];
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv): Config {
   const gatewayApiKey = secret(env, "GATEWAY_API_KEY");
   const backendApiKey = secret(env, "BACKEND_API_KEY");
   if (gatewayApiKey === backendApiKey) {
     throw new Error("GATEWAY_API_KEY and BACKEND_API_KEY must differ");
-  }
-  if (!env.BACKEND_URL) throw new Error("BACKEND_URL is required");
-  const url = new URL(env.BACKEND_URL);
-  if (
-    !["http:", "https:"].includes(url.protocol) ||
-    url.username || url.password || url.search || url.hash || url.pathname !== "/"
-  ) {
-    throw new Error("BACKEND_URL must be an HTTP(S) origin without credentials, path, query, or fragment");
-  }
-  const modelAlias = env.MODEL_ALIAS ?? "qwen3.8-27b";
-  if (!/^[a-zA-Z0-9._-]{1,100}$/.test(modelAlias)) {
-    throw new Error("MODEL_ALIAS must be 1-100 letters, digits, dots, underscores, or hyphens");
   }
   // Container Apps ingress times out a request after 240s of *silence*, not of total
   // duration, so a steadily streaming response may run far longer. The idle limit stays
@@ -64,10 +108,9 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
   }
   return {
     port: integer(env, "PORT", 8080, 65535),
-    backendUrl: url.origin,
+    backends: backends(env),
     gatewayApiKey,
     backendApiKey,
-    modelAlias,
     maxBodyBytes: integer(env, "MAX_BODY_BYTES", 1_048_576, 16_777_216),
     maxConcurrentRequests: integer(env, "MAX_CONCURRENT_REQUESTS", 1, 100),
     requestsPerMinute: integer(env, "REQUESTS_PER_MINUTE", 30, 10000),

@@ -7,10 +7,12 @@ param registryName string
 param identityName string = 'qwen-gateway-pull'
 param environmentStorageName string = 'qwen-models'
 param gatewayName string = 'qwen-gateway'
-param modelAppName string = 'qwen-model'
 
-@description('Existing workload profile NAME for Consumption-GPU-NC24-A100, not a dedicated NC24-A100 profile.')
-param gpuWorkloadProfileName string
+@description('Existing workload profile NAME for Consumption-GPU-NC24-A100, not a dedicated NC24-A100 profile. Empty skips A100 models in models.json.')
+param gpuWorkloadProfileName string = ''
+
+@description('Existing workload profile NAME for Consumption-GPU-NC8as-T4. Empty skips T4 models in models.json.')
+param t4WorkloadProfileName string = ''
 
 @description('Existing ordinary CPU Consumption profile name.')
 param cpuWorkloadProfileName string = 'Consumption'
@@ -21,18 +23,7 @@ param gatewayImage string
 @description('Official llama.cpp server-cuda image pinned by digest, e.g. ghcr.io/ggml-org/llama.cpp@sha256:...')
 param modelImage string
 
-@description('Supplied from model.json by main.bicepparam.')
-param modelFile string
-param modelAlias string = 'qwen3.8-27b'
-
-@minValue(1024)
-@maxValue(262144)
-param contextTokens int
-
-@description('Supplied from model.json by main.bicepparam: MTP draft head stored next to the model.')
-param mtpFile string
-
-@description('Use the MTP head for speculative decoding. Flip without a workflow run: az containerapp update --set-env-vars MTP_ENABLED=false (restarts the model container).')
+@description('Use each model\'s MTP head for speculative decoding. Flip without a workflow run: az containerapp update --set-env-vars MTP_ENABLED=false (restarts that model container).')
 param mtpEnabled bool = true
 
 @description('Maximum thinking tokens per response before llama.cpp forces the answer; -1 means unlimited. Flip without a workflow run: az containerapp update --set-env-vars LLAMA_ARG_THINK_BUDGET=<n> (restarts the model container).')
@@ -44,8 +35,8 @@ param thinkingBudgetTokens int = 8192
 @maxValue(32768)
 param maxOutputTokens int = 32768
 
-@description('Layers kept in VRAM: "all", "auto", or an exact count. Lower counts spill layers to CPU, which approximates a smaller GPU for capacity testing. Flip without a workflow run: az containerapp update --set-env-vars LLAMA_ARG_N_GPU_LAYERS=40 (restarts the model container).')
-param gpuLayers string = 'all'
+@description('Overrides the A100 model\'s layers kept in VRAM: "all", "auto", or an exact count. Lower counts spill layers to CPU, which approximates a smaller GPU for capacity testing. Empty uses models.json. T4 models always use their catalog value, because llama.cpp must fit them automatically.')
+param gpuLayers string = ''
 
 @description('Optional CIDR allowlist for the public gateway, for example ["203.0.113.4/32"]. Empty means any address may reach the gateway and only the API key stands between the internet and the GPU.')
 param allowedClientIpRanges array = []
@@ -72,19 +63,36 @@ resource pullIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-
   name: identityName
 }
 
-// llama.cpp loads any configured draft model, so both speculative settings must be set or unset together.
-// This wrapper derives them from the single MTP_ENABLED flag when the container starts.
+// A GPU container must request its whole workload profile. The startup probe allows 60 checks, so
+// the period sets the load window: the T4 model reads ~35 GB from Azure Files and gets 20 minutes.
+var gpuSizes = {
+  a100: { profile: gpuWorkloadProfileName, cpu: 24, memory: '220Gi', startupPeriodSeconds: 10 }
+  t4: { profile: t4WorkloadProfileName, cpu: 8, memory: '56Gi', startupPeriodSeconds: 20 }
+}
+// A model is deployed only when the workload profile for its GPU is configured.
+var models = filter(loadJsonContent('../models.json').models, m => !empty(gpuSizes[m.gpu].profile))
+
+// llama.cpp loads any configured draft model, so the speculative settings must be set or unset together.
+// This wrapper derives them from the single MTP_ENABLED flag when the container starts. A model whose
+// MTP head is built into its weights has no MTP_MODEL_PATH.
 // Windows checkouts give this string CRLF line endings; the command strips CR because /bin/sh rejects it.
 var modelEntrypoint = '''
 set -eu
 case "$(printf '%s' "${MTP_ENABLED:-}" | tr 'A-Z' 'a-z')" in
   true)
     export LLAMA_ARG_SPEC_TYPE=draft-mtp
-    export LLAMA_ARG_SPEC_DRAFT_MODEL="$MTP_MODEL_PATH"
-    echo "MTP speculative decoding: enabled ($MTP_MODEL_PATH)"
+    if [ -n "${MTP_MODEL_PATH:-}" ]; then
+      export LLAMA_ARG_SPEC_DRAFT_MODEL="$MTP_MODEL_PATH"
+    else
+      unset LLAMA_ARG_SPEC_DRAFT_MODEL
+    fi
+    if [ -n "${MTP_DRAFT_TOKENS:-}" ]; then
+      export LLAMA_ARG_SPEC_DRAFT_N_MAX="$MTP_DRAFT_TOKENS"
+    fi
+    echo "MTP speculative decoding: enabled (${MTP_MODEL_PATH:-built into the model})"
     ;;
   false)
-    unset LLAMA_ARG_SPEC_TYPE LLAMA_ARG_SPEC_DRAFT_MODEL
+    unset LLAMA_ARG_SPEC_TYPE LLAMA_ARG_SPEC_DRAFT_MODEL LLAMA_ARG_SPEC_DRAFT_N_MAX
     echo "MTP speculative decoding: disabled"
     ;;
   *)
@@ -95,12 +103,12 @@ esac
 exec /app/llama-server
 '''
 
-resource model 'Microsoft.App/containerApps@2025-01-01' = {
-  name: modelAppName
+resource modelApps 'Microsoft.App/containerApps@2025-01-01' = [for m in models: {
+  name: m.appName
   location: location
   properties: {
     managedEnvironmentId: environment.id
-    workloadProfileName: gpuWorkloadProfileName
+    workloadProfileName: gpuSizes[m.gpu].profile
     configuration: {
       activeRevisionsMode: 'Single'
       secrets: [{ name: 'backend-api-key', value: backendApiKey }]
@@ -117,29 +125,30 @@ resource model 'Microsoft.App/containerApps@2025-01-01' = {
         name: 'model'
         image: modelImage
         command: ['/bin/sh', '-c', replace(modelEntrypoint, '\r', '')]
-        resources: { cpu: 24, memory: '220Gi' }
-        env: [
-          { name: 'LLAMA_ARG_MODEL', value: '/models/${modelFile}' }
+        resources: { cpu: gpuSizes[m.gpu].cpu, memory: gpuSizes[m.gpu].memory }
+        env: concat([
+          // Later split shards are found next to the first file by name.
+          { name: 'LLAMA_ARG_MODEL', value: '/models/${m.files[0].fileName}' }
           { name: 'MTP_ENABLED', value: mtpEnabled ? 'true' : 'false' }
-          { name: 'MTP_MODEL_PATH', value: '/models/${mtpFile}' }
-          { name: 'LLAMA_ARG_ALIAS', value: modelAlias }
+          { name: 'MTP_MODEL_PATH', value: contains(m.mtp, 'fileName') ? '/models/${m.mtp.fileName}' : '' }
+          { name: 'LLAMA_ARG_ALIAS', value: m.alias }
           { name: 'LLAMA_ARG_HOST', value: '0.0.0.0' }
           { name: 'LLAMA_ARG_PORT', value: '8080' }
-          { name: 'LLAMA_ARG_N_GPU_LAYERS', value: gpuLayers }
-          { name: 'LLAMA_ARG_CTX_SIZE', value: string(contextTokens) }
+          { name: 'LLAMA_ARG_N_GPU_LAYERS', value: m.gpu == 'a100' && !empty(gpuLayers) ? gpuLayers : m.gpuLayers }
+          { name: 'LLAMA_ARG_CTX_SIZE', value: string(m.contextTokens) }
           { name: 'LLAMA_ARG_N_PARALLEL', value: '3' }
           { name: 'LLAMA_ARG_KV_UNIFIED', value: 'true' }
           { name: 'LLAMA_ARG_THINK_BUDGET', value: string(thinkingBudgetTokens) }
           { name: 'LLAMA_ARG_THINK_BUDGET_MESSAGE', value: '\n\nI have reached my thinking budget. I will summarize what I established, then take one concrete step, choosing a different one if my last action failed.\n' }
           { name: 'LLAMA_ARG_JINJA', value: 'true' }
           { name: 'LLAMA_API_KEY', secretRef: 'backend-api-key' }
-        ]
+        ], contains(m.mtp, 'draftTokens') ? [{ name: 'MTP_DRAFT_TOKENS', value: string(m.mtp.draftTokens) }] : [])
         volumeMounts: [{ volumeName: 'models', mountPath: '/models' }]
         probes: [
           {
             type: 'Startup'
             httpGet: { path: '/health', port: 8080 }
-            periodSeconds: 10
+            periodSeconds: gpuSizes[m.gpu].startupPeriodSeconds
             timeoutSeconds: 5
             failureThreshold: 60
           }
@@ -168,11 +177,12 @@ resource model 'Microsoft.App/containerApps@2025-01-01' = {
       }
     }
   }
-}
+}]
 
 resource gateway 'Microsoft.App/containerApps@2025-01-01' = {
   name: gatewayName
   location: location
+  dependsOn: [modelApps]
   identity: {
     type: 'UserAssigned'
     userAssignedIdentities: { '${pullIdentity.id}': {} }
@@ -212,8 +222,9 @@ resource gateway 'Microsoft.App/containerApps@2025-01-01' = {
         resources: { cpu: json('0.25'), memory: '0.5Gi' }
         env: [
           { name: 'PORT', value: '8080' }
-          { name: 'BACKEND_URL', value: 'https://${model.properties.configuration.ingress.fqdn}' }
-          { name: 'MODEL_ALIAS', value: modelAlias }
+          // Internal ingress FQDNs are <app>.internal.<environment domain>; the workflow verifies them
+          // after deployment, because Bicep cannot loop over the deployed apps' properties here.
+          { name: 'MODEL_BACKENDS', value: join(map(models, m => '${m.alias}=https://${m.appName}.internal.${environment.properties.defaultDomain}'), ',') }
           { name: 'GATEWAY_API_KEY', secretRef: 'gateway-api-key' }
           { name: 'BACKEND_API_KEY', secretRef: 'backend-api-key' }
           { name: 'MAX_BODY_BYTES', value: '1048576' }
@@ -255,4 +266,4 @@ resource gateway 'Microsoft.App/containerApps@2025-01-01' = {
 }
 
 output gatewayBaseUrl string = 'https://${gateway.properties.configuration.ingress.fqdn}/v1'
-output modelInternalUrl string = 'https://${model.properties.configuration.ingress.fqdn}'
+output models array = [for m in models: { alias: m.alias, appName: m.appName, gpu: m.gpu }]

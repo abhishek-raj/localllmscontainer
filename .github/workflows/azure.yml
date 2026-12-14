@@ -52,6 +52,7 @@ jobs:
           $env:AZURE_LOCATION = 'westus3'
           $env:ACR_NAME = 'ciregistry'
           $env:GPU_PROFILE_NAME = 'gpu'
+          $env:T4_GPU_PROFILE_NAME = 't4'
           $env:GATEWAY_IMAGE = 'example.azurecr.io/gateway@sha256:' + ('a' * 64)
           $env:MODEL_IMAGE = 'ghcr.io/ggml-org/llama.cpp@sha256:' + ('b' * 64)
           $env:GATEWAY_API_KEY = 'ci-only-not-a-secret-client-' + ('a' * 32)
@@ -60,7 +61,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Parameter compilation failed' }
 
   deploy:
-    name: Deploy gateway and model
+    name: Deploy gateway and models
     needs: validate
     if: github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: windows-latest
@@ -81,6 +82,7 @@ jobs:
       ACR_NAME: ${{ vars.ACR_NAME }}
       STORAGE_ACCOUNT_NAME: ${{ vars.STORAGE_ACCOUNT_NAME }}
       GPU_PROFILE_NAME: ${{ vars.GPU_PROFILE_NAME }}
+      T4_GPU_PROFILE_NAME: ${{ vars.T4_GPU_PROFILE_NAME }}
       MODEL_IMAGE: ${{ vars.MODEL_IMAGE }}
       MTP_ENABLED: ${{ vars.MTP_ENABLED }}
       THINKING_BUDGET_TOKENS: ${{ vars.THINKING_BUDGET_TOKENS }}
@@ -114,10 +116,9 @@ jobs:
           GATEWAY_API_KEY: ${{ secrets.GATEWAY_API_KEY }}
           BACKEND_API_KEY: ${{ secrets.BACKEND_API_KEY }}
         run: |
-          foreach ($name in @('GPU_PROFILE_NAME', 'MODEL_IMAGE')) {
-            if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
-              throw "Missing production variable: $name"
-            }
+          if ([string]::IsNullOrWhiteSpace($env:MODEL_IMAGE)) { throw 'Missing production variable: MODEL_IMAGE' }
+          if ([string]::IsNullOrWhiteSpace($env:GPU_PROFILE_NAME) -and [string]::IsNullOrWhiteSpace($env:T4_GPU_PROFILE_NAME)) {
+            throw 'Set GPU_PROFILE_NAME (A100) and/or T4_GPU_PROFILE_NAME (T4) to deploy at least one model'
           }
           if ($env:MODEL_IMAGE -cnotmatch '^ghcr\.io/ggml-org/llama\.cpp@sha256:[a-f0-9]{64}$') {
             throw 'MODEL_IMAGE must pin the official llama.cpp CUDA server image by digest'
@@ -159,14 +160,20 @@ jobs:
           $raw = az containerapp env show --name $env:ACA_ENVIRONMENT --resource-group $env:AZURE_RESOURCE_GROUP -o json --only-show-errors
           if ($LASTEXITCODE -ne 0) { throw 'Cannot read Container Apps environment' }
           $environment = $raw | ConvertFrom-Json
-          $gpu = @($environment.properties.workloadProfiles | Where-Object {
-            $_.name -eq $env:GPU_PROFILE_NAME -and $_.workloadProfileType -eq 'Consumption-GPU-NC24-A100'
-          })
-          $cpu = @($environment.properties.workloadProfiles | Where-Object {
-            $_.name -eq 'Consumption' -and $_.workloadProfileType -eq 'Consumption'
-          })
-          if ($env:BOOTSTRAP_ONLY -ne 'true' -and ($gpu.Count -ne 1 -or $cpu.Count -ne 1)) {
-            throw 'The configured serverless A100 profile and CPU Consumption profile must both exist'
+          $profiles = @($environment.properties.workloadProfiles)
+          $cpu = @($profiles | Where-Object { $_.name -eq 'Consumption' -and $_.workloadProfileType -eq 'Consumption' })
+          if ($env:BOOTSTRAP_ONLY -ne 'true') {
+            if ($cpu.Count -ne 1) { throw 'The CPU Consumption profile must exist' }
+            foreach ($gpu in @(
+              @{ Variable = 'GPU_PROFILE_NAME'; Type = 'Consumption-GPU-NC24-A100' },
+              @{ Variable = 'T4_GPU_PROFILE_NAME'; Type = 'Consumption-GPU-NC8as-T4' }
+            )) {
+              $name = [Environment]::GetEnvironmentVariable($gpu.Variable)
+              if ([string]::IsNullOrWhiteSpace($name)) { continue }
+              if (@($profiles | Where-Object { $_.name -eq $name -and $_.workloadProfileType -eq $gpu.Type }).Count -ne 1) {
+                throw "$($gpu.Variable) must name an existing serverless $($gpu.Type) profile"
+              }
+            }
           }
           if ([string]::IsNullOrWhiteSpace($environment.location)) { throw 'Environment region is missing' }
           "AZURE_LOCATION=$($environment.location)" >> $env:GITHUB_ENV
@@ -190,7 +197,7 @@ jobs:
             "No model was downloaded and no apps were deployed. Run again with bootstrap_only unchecked to download the pinned model and deploy." >> $env:GITHUB_STEP_SUMMARY
             "Any previously deployed apps remain unchanged; bootstrap-only does not stop existing GPU replicas." >> $env:GITHUB_STEP_SUMMARY
           }
-      - name: Stream and verify pinned model into Azure Files
+      - name: Stream and verify pinned models into Azure Files
         if: ${{ !inputs.bootstrap_only }}
         timeout-minutes: 100
         run: |
@@ -201,10 +208,11 @@ jobs:
             $env:AZURE_STORAGE_KEY = $key
             node .\dist\scripts\download-model.js
             if ($LASTEXITCODE -ne 0) { throw 'Model transfer or verification failed; app deployment blocked' }
-            $model = Get-Content .\model.json -Raw | ConvertFrom-Json
-            "Model file verified: $($model.fileName)" >> $env:GITHUB_STEP_SUMMARY
-            "MTP draft head verified: $($model.mtp.fileName)" >> $env:GITHUB_STEP_SUMMARY
-            "Context window: $($model.contextTokens) tokens" >> $env:GITHUB_STEP_SUMMARY
+            $profileVariables = @{ a100 = 'GPU_PROFILE_NAME'; t4 = 'T4_GPU_PROFILE_NAME' }
+            $catalog = (Get-Content .\models.json -Raw | ConvertFrom-Json).models
+            foreach ($model in $catalog | Where-Object { -not [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($profileVariables[$_.gpu])) }) {
+              "Model $($model.alias) ($($model.gpu)): $(($model.files.fileName) -join ', ') verified; context $($model.contextTokens) tokens" >> $env:GITHUB_STEP_SUMMARY
+            }
           } finally {
             if (Test-Path Env:\AZURE_STORAGE_KEY) { Remove-Item Env:\AZURE_STORAGE_KEY }
             $key = $null
@@ -215,7 +223,7 @@ jobs:
           $tag = "$env:GITHUB_SHA-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
           $image = & .\scripts\build-gateway.ps1 -Registry $env:ACR_NAME -ResourceGroup $env:AZURE_RESOURCE_GROUP -Tag $tag
           "GATEWAY_IMAGE=$image" >> $env:GITHUB_ENV
-      - name: Deploy both apps with secure parameters
+      - name: Deploy gateway and models with secure parameters
         if: ${{ !inputs.bootstrap_only }}
         env:
           GATEWAY_API_KEY: ${{ secrets.GATEWAY_API_KEY }}
@@ -224,15 +232,23 @@ jobs:
           $name = "inference-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
           az deployment group validate --resource-group $env:AZURE_RESOURCE_GROUP --parameters .\infra\main.bicepparam --only-show-errors --output none
           if ($LASTEXITCODE -ne 0) { throw 'Azure deployment validation failed' }
-          $baseUrl = az deployment group create --name $name --resource-group $env:AZURE_RESOURCE_GROUP --parameters .\infra\main.bicepparam --query properties.outputs.gatewayBaseUrl.value -o tsv --only-show-errors
-          if ($LASTEXITCODE -ne 0 -or $baseUrl -notmatch '^https://[^/]+/v1$') {
-            throw 'App deployment failed or returned no gateway URL'
+          $raw = az deployment group create --name $name --resource-group $env:AZURE_RESOURCE_GROUP --parameters .\infra\main.bicepparam --query properties.outputs -o json --only-show-errors
+          if ($LASTEXITCODE -ne 0) { throw 'App deployment failed' }
+          $outputs = $raw | ConvertFrom-Json
+          $baseUrl = $outputs.gatewayBaseUrl.value
+          $models = @($outputs.models.value)
+          if ($baseUrl -notmatch '^https://[^/]+/v1$' -or $models.Count -lt 1) {
+            throw 'App deployment returned no gateway URL or no models'
           }
           "GATEWAY_BASE_URL=$baseUrl" >> $env:GITHUB_ENV
+          "GATEWAY_MODELS=$(($models.alias) -join ',')" >> $env:GITHUB_ENV
+          "MODEL_DEPLOYMENTS=$(($models | ForEach-Object { "$($_.alias)=$($_.appName)" }) -join ',')" >> $env:GITHUB_ENV
       - name: Verify deployed boundaries and revisions
         if: ${{ !inputs.bootstrap_only }}
         run: |
-          foreach ($name in @('qwen-gateway', 'qwen-model')) {
+          $modelApps = @($env:MODEL_DEPLOYMENTS -split ',' | ForEach-Object { ($_ -split '=', 2)[1] })
+          $fqdns = @{}
+          foreach ($name in @('qwen-gateway') + $modelApps) {
             $raw = az containerapp show --name $name --resource-group $env:AZURE_RESOURCE_GROUP -o json --only-show-errors
             if ($LASTEXITCODE -ne 0) { throw "Cannot inspect $name" }
             $app = $raw | ConvertFrom-Json
@@ -243,16 +259,29 @@ jobs:
             if ($app.properties.template.scale.minReplicas -ne 0 -or $app.properties.template.scale.maxReplicas -ne 1) {
               throw "Unexpected replica limits on $name"
             }
-            if ($name -eq 'qwen-model' -and $app.properties.template.scale.cooldownPeriod -ne 600) {
-              throw 'Model startup cooldown was not applied'
+            if ($name -ne 'qwen-gateway' -and $app.properties.template.scale.cooldownPeriod -ne 600) {
+              throw "Model startup cooldown was not applied to $name"
             }
             $expectedRevision = "$name--$env:DEPLOYMENT_REVISION"
             if ($app.properties.latestRevisionName -ne $expectedRevision) {
               throw "Unexpected latest revision of $name; inspect the deployment"
             }
-            if ($name -eq 'qwen-gateway' -and $app.properties.latestReadyRevisionName -ne $expectedRevision) {
-              throw 'The new gateway revision is not ready; inspect its logs'
+            if ($name -eq 'qwen-gateway') {
+              if ($app.properties.latestReadyRevisionName -ne $expectedRevision) {
+                throw 'The new gateway revision is not ready; inspect its logs'
+              }
+              $routes = ($app.properties.template.containers[0].env | Where-Object name -eq 'MODEL_BACKENDS').value
+            } else {
+              $fqdns[$name] = $app.properties.configuration.ingress.fqdn
             }
+          }
+          # The gateway's routes are built from the environment domain; prove they match the real model endpoints.
+          $expectedRoutes = ($env:MODEL_DEPLOYMENTS -split ',' | ForEach-Object {
+            $alias, $appName = $_ -split '=', 2
+            "$alias=https://$($fqdns[$appName])"
+          }) -join ','
+          if ($routes -cne $expectedRoutes) {
+            throw 'Gateway MODEL_BACKENDS does not match the deployed model endpoints'
           }
       - name: Smoke test the gateway without inference
         if: ${{ !inputs.bootstrap_only }}
@@ -265,20 +294,29 @@ jobs:
           "Gateway base URL: not shown, because run summaries are public in public repositories. To print it, run ``az containerapp show --name qwen-gateway --resource-group <resource-group> --query properties.configuration.ingress.fqdn -o tsv`` and append ``/v1``." >> $env:GITHUB_STEP_SUMMARY
           "Gateway image: $env:GATEWAY_IMAGE" >> $env:GITHUB_STEP_SUMMARY
           "Model image: $env:MODEL_IMAGE" >> $env:GITHUB_STEP_SUMMARY
+          "Deployed models: $env:GATEWAY_MODELS" >> $env:GITHUB_STEP_SUMMARY
           "MTP speculative decoding: $(if ($env:MTP_ENABLED -eq 'false') { 'disabled' } else { 'enabled' })" >> $env:GITHUB_STEP_SUMMARY
           "Thinking budget: $(if ([string]::IsNullOrWhiteSpace($env:THINKING_BUDGET_TOKENS)) { '8192' } else { $env:THINKING_BUDGET_TOKENS }) tokens (-1 = unlimited)" >> $env:GITHUB_STEP_SUMMARY
-          "GPU layers in VRAM: $(if ([string]::IsNullOrWhiteSpace($env:GPU_LAYERS)) { 'all' } else { $env:GPU_LAYERS })" >> $env:GITHUB_STEP_SUMMARY
+          "GPU layers in VRAM (A100 model): $(if ([string]::IsNullOrWhiteSpace($env:GPU_LAYERS)) { 'from models.json' } else { $env:GPU_LAYERS })" >> $env:GITHUB_STEP_SUMMARY
           "Gateway IP allowlist: $(if ([string]::IsNullOrWhiteSpace($env:ALLOWED_CLIENT_IPS)) { 'not set, any address may reach the gateway' } else { 'enforced at ingress' })" >> $env:GITHUB_STEP_SUMMARY
           "Health, local discovery, and rejected-auth checks passed. No inference request was sent." >> $env:GITHUB_STEP_SUMMARY
-      - name: Warm model and verify exact revision health
+      - name: Warm each model and verify exact revision health
         if: ${{ !inputs.bootstrap_only }}
-        timeout-minutes: 20
+        timeout-minutes: 60
         env:
           GATEWAY_API_KEY: ${{ secrets.GATEWAY_API_KEY }}
+          # Up to the T4 model's 20-minute startup window; warmup returns as soon as a model is ready.
+          GATEWAY_WARMUP_TIMEOUT_MS: '1200000'
         run: |
-          node .\scripts\warmup.mjs
-          if ($LASTEXITCODE -ne 0) { throw 'Model warmup failed; inspect model logs' }
-          & .\scripts\verify-model-ready.ps1 -ResourceGroup $env:AZURE_RESOURCE_GROUP -Revision "qwen-model--$env:DEPLOYMENT_REVISION"
+          # One model at a time, so only one GPU is waking at once.
+          foreach ($deployment in $env:MODEL_DEPLOYMENTS -split ',') {
+            $alias, $appName = $deployment -split '=', 2
+            $env:GATEWAY_MODEL = $alias
+            node .\scripts\warmup.mjs
+            if ($LASTEXITCODE -ne 0) { throw "Warmup of $alias failed; inspect $appName logs" }
+            & .\scripts\verify-model-ready.ps1 -ResourceGroup $env:AZURE_RESOURCE_GROUP -AppName $appName -Revision "$appName--$env:DEPLOYMENT_REVISION"
+            "Model $alias ($appName): authenticated health and the exact deployed revision are healthy." >> $env:GITHUB_STEP_SUMMARY
+          }
           "### Model startup verified" >> $env:GITHUB_STEP_SUMMARY
-          "Authenticated model health and the exact deployed model revision are healthy. No inference was generated." >> $env:GITHUB_STEP_SUMMARY
-          "GPU startup and the 10-minute idle cooldown are billable. Minimum replicas remain zero." >> $env:GITHUB_STEP_SUMMARY
+          "No inference was generated." >> $env:GITHUB_STEP_SUMMARY
+          "GPU startup and each model's 10-minute idle cooldown are billable. Minimum replicas remain zero." >> $env:GITHUB_STEP_SUMMARY

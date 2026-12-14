@@ -2,7 +2,7 @@ import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import type { Config } from "./config.js";
+import type { Backend, Config } from "./config.js";
 
 type LogEvent = Record<string, string | number | boolean>;
 export type Logger = (event: LogEvent) => void;
@@ -83,11 +83,27 @@ function parseBody(raw: Buffer): object {
   return body;
 }
 
-function validateBody(raw: Buffer, config: Config): string {
-  const body = parseBody(raw);
-  if (!("model" in body) || body.model !== config.modelAlias) {
-    throw new RequestError(400, "invalid_model", `Use model ${config.modelAlias}`);
+function findBackend(config: Config, model: unknown): Backend {
+  const backend = config.backends.find((candidate) => candidate.alias === model);
+  if (!backend) {
+    throw new RequestError(400, "invalid_model", `Use one of: ${config.backends.map((entry) => entry.alias).join(", ")}`);
   }
+  return backend;
+}
+
+function validateWarmup(raw: Buffer, config: Config): Backend {
+  const body = parseBody(raw) as Record<string, unknown>;
+  const keys = Object.keys(body);
+  if (keys.length === 0) return config.backends[0]!;
+  if (keys.length !== 1 || keys[0] !== "model") {
+    throw new RequestError(400, "invalid_body", "Warmup accepts only an empty object or {\"model\": \"<alias>\"}");
+  }
+  return findBackend(config, body.model);
+}
+
+function validateBody(raw: Buffer, config: Config): { body: string; backend: Backend } {
+  const body = parseBody(raw);
+  const backend = findBackend(config, "model" in body ? body.model : undefined);
   if ("stream" in body && typeof body.stream !== "boolean") {
     throw new RequestError(400, "invalid_stream", "stream must be a boolean");
   }
@@ -108,7 +124,7 @@ function validateBody(raw: Buffer, config: Config): string {
   }
   const normalized = { ...body, max_tokens: limit };
   if ("max_completion_tokens" in normalized) delete normalized.max_completion_tokens;
-  return JSON.stringify(normalized);
+  return { body: JSON.stringify(normalized), backend };
 }
 
 export function createGateway(
@@ -116,7 +132,11 @@ export function createGateway(
   log: Logger = (event) => console.log(JSON.stringify(event)),
 ) {
   const keyHash = digest(config.gatewayApiKey);
+  // Uploads count against a total of one model's limit per backend before the target is
+  // known; each backend's own limit is enforced once the body names the model.
+  const maxActive = config.maxConcurrentRequests * config.backends.length;
   let active = 0;
+  const activeByModel = new Map<string, number>();
   let remaining = config.requestsPerMinute;
   let windowStart = Date.now();
 
@@ -133,6 +153,8 @@ export function createGateway(
     const requestId = randomUUID();
     res.setHeader("x-request-id", requestId);
     let acquired = false;
+    let backend: Backend | undefined;
+    const tag = (): LogEvent => backend ? { model: backend.alias } : {};
     let timeout: NodeJS.Timeout | undefined;
     let idleTimeout: NodeJS.Timeout | undefined;
     const controller = new AbortController();
@@ -166,7 +188,7 @@ export function createGateway(
       if (req.method === "GET" && req.url === "/v1/models") {
         reply(res, 200, {
           object: "list",
-          data: [{ id: config.modelAlias, object: "model", created: 0, owned_by: "local" }],
+          data: config.backends.map((entry) => ({ id: entry.alias, object: "model", created: 0, owned_by: "local" })),
         });
         return;
       }
@@ -193,7 +215,7 @@ export function createGateway(
         throw new RequestError(429, "rate_limit", "Gateway request rate limit exceeded");
       }
       remaining--;
-      if (active >= config.maxConcurrentRequests) {
+      if (active >= maxActive) {
         res.setHeader("retry-after", "5");
         throw new RequestError(429, "busy", "Model is busy; retry later");
       }
@@ -201,13 +223,18 @@ export function createGateway(
       acquired = true;
       const raw = await readBody(req, config);
       let body: string | null = null;
+      let target: Backend;
       if (isWarmup) {
-        if (Object.keys(parseBody(raw)).length !== 0) {
-          throw new RequestError(400, "invalid_body", "Warmup requires an empty JSON object");
-        }
+        target = validateWarmup(raw, config);
       } else {
-        body = validateBody(raw, config);
+        ({ body, backend: target } = validateBody(raw, config));
       }
+      if ((activeByModel.get(target.alias) ?? 0) >= config.maxConcurrentRequests) {
+        res.setHeader("retry-after", "5");
+        throw new RequestError(429, "busy", "Model is busy; retry later");
+      }
+      activeByModel.set(target.alias, (activeByModel.get(target.alias) ?? 0) + 1);
+      backend = target;
       if (res.destroyed) throw new RequestError(400, "client_disconnected", "Client disconnected");
       const expire = () => {
         timedOut = true;
@@ -225,7 +252,7 @@ export function createGateway(
       timeout = setTimeout(expire, isWarmup ? Math.min(10000, config.upstreamTimeoutMs) : config.upstreamTimeoutMs);
       timeout.unref();
       armIdle();
-      const upstream = await fetch(new URL(isWarmup ? "/health" : req.url!, config.backendUrl), {
+      const upstream = await fetch(new URL(isWarmup ? "/health" : req.url!, target.url), {
         method: isWarmup ? "GET" : "POST",
         headers: {
           "authorization": `Bearer ${config.backendApiKey}`,
@@ -239,7 +266,7 @@ export function createGateway(
       });
       if (isWarmup) {
         await upstream.body?.cancel();
-        log({ event: "warmup_checked", requestId, status: upstream.status, durationMs: Date.now() - started });
+        log({ event: "warmup_checked", requestId, ...tag(), status: upstream.status, durationMs: Date.now() - started });
         if (upstream.status === 200) {
           reply(res, 200, { status: "ready" });
         } else if ([502, 503, 504].includes(upstream.status)) {
@@ -251,7 +278,7 @@ export function createGateway(
       }
       if (!upstream.ok || !upstream.body) {
         await upstream.body?.cancel();
-        log({ event: "upstream_rejected", requestId, status: upstream.status });
+        log({ event: "upstream_rejected", requestId, ...tag(), status: upstream.status });
         throw new RequestError(
           upstream.status >= 400 && upstream.status < 500 ? upstream.status : 502,
           "upstream_error",
@@ -271,24 +298,24 @@ export function createGateway(
         }
       };
       await pipeline(Readable.from(ticking()), res, { signal: controller.signal });
-      log({ event: "inference_complete", requestId, status: upstream.status, durationMs: Date.now() - started });
+      log({ event: "inference_complete", requestId, ...tag(), status: upstream.status, durationMs: Date.now() - started });
     } catch (error) {
       if (isWarmup && timedOut && !res.destroyed && !res.headersSent) {
-        log({ event: "warmup_pending", requestId, reason: "health_timeout", durationMs: Date.now() - started });
+        log({ event: "warmup_pending", requestId, ...tag(), reason: "health_timeout", durationMs: Date.now() - started });
         warming();
         return;
       }
       // A client that hangs up is not an upstream failure and has nothing to receive.
       // A gateway-initiated timeout also destroys the response, so it must not count here.
       if (clientGone && !timedOut && !(error instanceof RequestError)) {
-        log({ event: "client_disconnected", requestId, durationMs: Date.now() - started });
+        log({ event: "client_disconnected", requestId, ...tag(), durationMs: Date.now() - started });
         return;
       }
       const failure = error instanceof RequestError ? error
         : timedOut ? new RequestError(504, "upstream_timeout", "Model response timed out; use the authenticated /warmup endpoint before retrying after a cold start")
         : new RequestError(502, "upstream_unavailable", "Model connection failed or was interrupted");
       log({
-        event: "request_failed", requestId, status: failure.status, code: failure.code,
+        event: "request_failed", requestId, ...tag(), status: failure.status, code: failure.code,
         durationMs: Date.now() - started,
       });
       if (!res.destroyed && !res.headersSent) {
@@ -304,6 +331,7 @@ export function createGateway(
       res.off("close", onClose);
       controller.abort();
       if (acquired) active--;
+      if (backend) activeByModel.set(backend.alias, activeByModel.get(backend.alias)! - 1);
     }
   }
 

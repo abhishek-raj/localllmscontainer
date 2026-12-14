@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
-import { ensureModel, parseManifest, RANGE_BYTES, type ModelManifest, type ModelStore } from "../scripts/download-model.js";
+import {
+  enabledModels, ensureModel, filesToTransfer, parseCatalog, RANGE_BYTES, type ModelFile, type ModelStore,
+} from "../scripts/download-model.js";
 
 class MemoryStore implements ModelStore {
   files = new Map<string, { data: Buffer; etag: string }>();
@@ -57,66 +59,116 @@ async function* chunks(bytes: Buffer) {
   }
 }
 
-function manifestFor(bytes: Buffer): ModelManifest {
-  return parseManifest({
+function manifestFor(bytes: Buffer): ModelFile {
+  return {
     repository: "test/model",
     revision: "a".repeat(40),
     fileName: "test-Q4_K_M.gguf",
+    sourcePath: "test-Q4_K_M.gguf",
     sizeBytes: bytes.length,
     sha256: createHash("sha256").update(bytes).digest("hex"),
-    contextTokens: 65536,
-    mtp: {
-      fileName: "mtp-test.gguf",
-      sourcePath: "MTP/mtp-test.gguf",
-      sizeBytes: bytes.length,
-      sha256: createHash("sha256").update(bytes).digest("hex"),
-    },
-  });
+  };
 }
 
 const quiet = () => {};
+const readCatalog = async () => JSON.parse(await readFile(new URL("../../models.json", import.meta.url), "utf8"));
+const clone = <T>(value: T): T => structuredClone(value);
+const catalogModel = async (index: number) => {
+  const model = parseCatalog(await readCatalog())[index];
+  assert(model);
+  return model;
+};
 
-test("model manifest pins the four-bit file, digest, revision, and 262144 context", async () => {
-  const manifest = parseManifest(JSON.parse(await readFile(new URL("../../model.json", import.meta.url), "utf8")));
-  assert.equal(manifest.contextTokens, 262144);
-  assert.equal(manifest.fileName, "Qwen3.8-27B-UD-Q4_K_M.gguf");
-  assert.equal(manifest.sourcePath, manifest.fileName);
-  assert.equal(manifest.sizeBytes, 16464440224);
-  for (const override of [
-    { revision: "main" }, { fileName: "../escape.gguf" }, { sha256: "bad" },
-    { sizeBytes: -1 }, { contextTokens: 0 }, { repository: "https://elsewhere" }, { mtp: undefined },
-  ]) assert.throws(() => parseManifest({ ...manifest, ...override }), /Invalid model.json/);
-});
-
-test("model manifest pins the MTP draft head from the same revision", async () => {
-  const manifest = parseManifest(JSON.parse(await readFile(new URL("../../model.json", import.meta.url), "utf8")));
-  assert.deepEqual(manifest.mtp, {
-    repository: manifest.repository,
-    revision: manifest.revision,
+test("catalog pins Qwen3.8 on the A100 with its separate MTP head", async () => {
+  const qwen38 = await catalogModel(0);
+  assert.equal(qwen38.alias, "qwen3.8-27b");
+  assert.equal(qwen38.appName, "qwen-model");
+  assert.equal(qwen38.gpu, "a100");
+  assert.equal(qwen38.contextTokens, 262144);
+  assert.deepEqual(qwen38.files.map((file) => [file.fileName, file.sizeBytes]), [["Qwen3.8-27B-UD-Q4_K_M.gguf", 16464440224]]);
+  assert.deepEqual(qwen38.mtpFile, {
+    repository: "unsloth/Qwen3.8-27B-GGUF",
+    revision: "4ca720788d1e01f1bff70c033e0d0028fd02e502",
     fileName: "mtp-Qwen3.8-27B-Q4_0.gguf",
     sourcePath: "MTP/mtp-Qwen3.8-27B-Q4_0.gguf",
     sizeBytes: 1369590656,
     sha256: "50d9ce5a6da381bbcfb31061cf73df94a90e6faf8efeddee379a9cb8f1501c6e",
   });
-  for (const mtp of [
-    { sourcePath: "../MTP/mtp-Qwen3.8-27B-Q4_0.gguf" }, { sourcePath: "/MTP/mtp-Qwen3.8-27B-Q4_0.gguf" },
-    { sourcePath: "MTP/../mtp-Qwen3.8-27B-Q4_0.gguf" }, { sourcePath: "MTP/other.gguf" },
-    { fileName: manifest.fileName, sourcePath: `MTP/${manifest.fileName}` }, { fileName: ".hidden.gguf", sourcePath: "MTP/.hidden.gguf" },
-    { sha256: "bad" }, { sizeBytes: 0 },
-  ]) assert.throws(() => parseManifest({ ...manifest, mtp: { ...manifest.mtp, ...mtp } }), /Invalid model.json/);
 });
 
-test("MTP head downloads from its repository subdirectory into a flat share name", async () => {
-  const data = Buffer.from("mtp head bytes");
-  const { mtp } = manifestFor(data);
+test("catalog pins both Qwen4 Q4 shards on the T4 with built-in MTP", async () => {
+  const qwen4 = await catalogModel(1);
+  assert.equal(qwen4.alias, "qwen4-35b-a3b");
+  assert.equal(qwen4.gpu, "t4");
+  assert.equal(qwen4.gpuLayers, "auto");
+  assert.equal(qwen4.mtpFile, undefined);
+  assert.equal(qwen4.mtpDraftTokens, 2);
+  assert.deepEqual(qwen4.files.map((file) => [file.sourcePath, file.sizeBytes]), [
+    ["UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf", 23664328800],
+    ["UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf", 11520258240],
+  ]);
+});
+
+test("catalog rejects unsafe, incomplete, and conflicting entries", async () => {
+  const valid = await readCatalog();
+  const mutations: ((catalog: any) => void)[] = [
+    (c) => { c.models[0].revision = "main"; },
+    (c) => { c.models[0].repository = "https://elsewhere"; },
+    (c) => { c.models[0].gpu = "h100"; },
+    (c) => { c.models[0].contextTokens = 0; },
+    (c) => { c.models[0].gpuLayers = "most"; },
+    (c) => { c.models[0].appName = "Qwen_Model"; },
+    (c) => { c.models[0].appName = "qwen--model"; },
+    (c) => { c.models[0].files = []; },
+    (c) => { c.models[0].files[0].sha256 = "bad"; },
+    (c) => { c.models[0].files[0].sizeBytes = 0; },
+    (c) => { c.models[0].files[0].sourcePath = "../escape.gguf"; c.models[0].files[0].fileName = "escape.gguf"; },
+    (c) => { c.models[0].files[0].sourcePath = "UD/other.gguf"; },
+    (c) => { c.models[0].mtp.sourcePath = "MTP/../mtp-Qwen3.8-27B-Q4_0.gguf"; },
+    (c) => { c.models[0].mtp.fileName = ".hidden.gguf"; c.models[0].mtp.sourcePath = "MTP/.hidden.gguf"; },
+    (c) => { delete c.models[0].mtp; },
+    (c) => { c.models[1].mtp = { builtin: true, fileName: "x.gguf" }; },
+    (c) => { c.models[1].mtp.draftTokens = 0; },
+    (c) => { c.models[1].alias = c.models[0].alias; },
+    (c) => { c.models[1].appName = c.models[0].appName; },
+    (c) => { c.models[1].files[0].fileName = c.models[0].files[0].fileName; c.models[1].files[0].sourcePath = `x/${c.models[0].files[0].fileName}`; },
+    (c) => { c.models = []; },
+  ];
+  for (const mutate of mutations) {
+    const catalog = clone(valid);
+    mutate(catalog);
+    assert.throws(() => parseCatalog(catalog), /Invalid models.json/, mutate.toString());
+  }
+});
+
+test("only models whose GPU profile is configured are deployed and downloaded", async () => {
+  const catalog = parseCatalog(await readCatalog());
+  const aliases = (env: NodeJS.ProcessEnv) => enabledModels(catalog, env).map((model) => model.alias);
+  assert.deepEqual(aliases({ GPU_PROFILE_NAME: "gpu" }), ["qwen3.8-27b"]);
+  assert.deepEqual(aliases({ T4_GPU_PROFILE_NAME: "t4" }), ["qwen4-35b-a3b"]);
+  assert.deepEqual(aliases({ GPU_PROFILE_NAME: "gpu", T4_GPU_PROFILE_NAME: "t4" }), ["qwen3.8-27b", "qwen4-35b-a3b"]);
+  assert.throws(() => enabledModels(catalog, { GPU_PROFILE_NAME: " " }), /at least one model/);
+  assert.deepEqual(filesToTransfer(enabledModels(catalog, { T4_GPU_PROFILE_NAME: "t4" })).map((file) => file.fileName), [
+    "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+    "Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+  ]);
+  assert.deepEqual(filesToTransfer(enabledModels(catalog, { GPU_PROFILE_NAME: "gpu" })).map((file) => file.fileName), [
+    "Qwen3.8-27B-UD-Q4_K_M.gguf",
+    "mtp-Qwen3.8-27B-Q4_0.gguf",
+  ]);
+});
+
+test("files download from their repository subdirectory into a flat share name", async () => {
+  const data = Buffer.from("split shard bytes");
+  const file = { ...manifestFor(data), fileName: "shard-00002-of-00002.gguf", sourcePath: "UD-Q4_K_M/shard-00002-of-00002.gguf" };
   const store = new MemoryStore();
   const open = async (url: string) => {
-    assert.equal(url, `https://huggingface.co/test/model/resolve/${mtp.revision}/MTP/mtp-test.gguf`);
+    assert.equal(url, `https://huggingface.co/test/model/resolve/${file.revision}/UD-Q4_K_M/shard-00002-of-00002.gguf`);
     return chunks(data);
   };
-  assert.equal(await ensureModel(mtp, store, open, quiet), "downloaded");
-  assert.deepEqual(store.files.get("mtp-test.gguf")?.data, data);
-  assert(store.files.has("mtp-test.gguf.verified.json"));
+  assert.equal(await ensureModel(file, store, open, quiet), "downloaded");
+  assert.deepEqual(store.files.get("shard-00002-of-00002.gguf")?.data, data);
+  assert(store.files.has("shard-00002-of-00002.gguf.verified.json"));
 });
 
 test("streamed download uses bounded ranges, validates bytes, publishes, and reuses receipt", async () => {

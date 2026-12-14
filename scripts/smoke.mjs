@@ -2,12 +2,13 @@ import assert from "node:assert/strict";
 import { pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 
-export async function smoke(baseUrl, apiKey, { attempts = 12, retryDelayMs = 5000 } = {}) {
+export async function smoke(baseUrl, apiKey, { attempts = 12, retryDelayMs = 5000, models = ["qwen3.8-27b"] } = {}) {
   const url = new URL(baseUrl);
   assert(["http:", "https:"].includes(url.protocol), "Gateway URL must be HTTP(S)");
   assert(url.pathname === "/v1" && !url.search && !url.hash && !url.username && !url.password,
     "Gateway URL must end in /v1, without credentials, query, or fragment");
   assert(apiKey && apiKey.length >= 32, "A gateway key of at least 32 characters is required");
+  assert(Array.isArray(models) && models.length > 0, "At least one expected model is required");
 
   const request = async (path, options = {}) => {
     try {
@@ -41,13 +42,13 @@ export async function smoke(baseUrl, apiKey, { attempts = 12, retryDelayMs = 500
   await ready.arrayBuffer();
   assert.equal(ready.status, 200, "Gateway readiness check failed");
 
-  const models = await request("/v1/models", {
+  const discovery = await request("/v1/models", {
     headers: { authorization: `Bearer ${apiKey}` },
   });
-  assert.equal(models.status, 200, "Authenticated model discovery failed");
-  const listing = await models.json();
-  assert(listing.object === "list" && listing.data?.some((model) => model.id === "qwen3.8-27b"),
-    "Gateway did not advertise the expected model");
+  assert.equal(discovery.status, 200, "Authenticated model discovery failed");
+  const listing = await discovery.json();
+  const advertised = listing.object === "list" && Array.isArray(listing.data) ? listing.data.map((model) => model.id) : [];
+  assert.deepEqual([...advertised].sort(), [...models].sort(), "Gateway did not advertise exactly the deployed models");
 
   // Unsupported path is deliberate: even an auth regression cannot trigger inference.
   for (const authorization of [undefined, "Bearer deliberately-invalid-key"]) {
@@ -62,7 +63,8 @@ export async function smoke(baseUrl, apiKey, { attempts = 12, retryDelayMs = 500
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
-    await smoke(process.env.GATEWAY_BASE_URL, process.env.GATEWAY_API_KEY);
+    const models = process.env.GATEWAY_MODELS?.split(",").map((model) => model.trim()).filter(Boolean);
+    await smoke(process.env.GATEWAY_BASE_URL, process.env.GATEWAY_API_KEY, models?.length ? { models } : {});
     console.log("Gateway smoke tests passed without an inference request.");
   } catch (error) {
     console.error(error instanceof Error ? error.message : "Smoke test failed");

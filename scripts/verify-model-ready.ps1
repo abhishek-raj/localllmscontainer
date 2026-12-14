@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory)][string] $ResourceGroup,
     [Parameter(Mandatory)][string] $Revision,
+    [ValidatePattern('^[a-z][a-z0-9-]{0,31}$')][string] $AppName = 'qwen-model',
     [ValidateRange(1, 540)][int] $TimeoutSeconds = 540
 )
 $ErrorActionPreference = 'Stop'
@@ -8,7 +9,7 @@ $timer = [Diagnostics.Stopwatch]::StartNew()
 $attempts = [Math]::Ceiling($TimeoutSeconds / 5)
 Write-Host "Waiting for actual model health on $Revision (not just latestReadyRevisionName)."
 for ($attempt = 0; $attempt -lt $attempts; $attempt++) {
-    $raw = az containerapp revision show --name qwen-model --resource-group $ResourceGroup --revision $Revision --output json --only-show-errors
+    $raw = az containerapp revision show --name $AppName --resource-group $ResourceGroup --revision $Revision --output json --only-show-errors
     if ($LASTEXITCODE -ne 0) { throw 'Cannot read model revision health' }
     $revisionStatus = $raw | ConvertFrom-Json
     if ($revisionStatus.name -ne $Revision) { throw 'Azure returned an unexpected model revision' }

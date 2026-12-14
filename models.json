@@ -1,0 +1,54 @@
+{
+  "models": [
+    {
+      "alias": "qwen3.8-27b",
+      "appName": "qwen-model",
+      "gpu": "a100",
+      "repository": "unsloth/Qwen3.8-27B-GGUF",
+      "revision": "4ca720788d1e01f1bff70c033e0d0028fd02e502",
+      "contextTokens": 262144,
+      "gpuLayers": "all",
+      "files": [
+        {
+          "fileName": "Qwen3.8-27B-UD-Q4_K_M.gguf",
+          "sourcePath": "Qwen3.8-27B-UD-Q4_K_M.gguf",
+          "sizeBytes": 16464440224,
+          "sha256": "322e194ff79741c7baa497c240f677f54b201b0efab44ca8e50f122b39123482"
+        }
+      ],
+      "mtp": {
+        "fileName": "mtp-Qwen3.8-27B-Q4_0.gguf",
+        "sourcePath": "MTP/mtp-Qwen3.8-27B-Q4_0.gguf",
+        "sizeBytes": 1369590656,
+        "sha256": "50d9ce5a6da381bbcfb31061cf73df94a90e6faf8efeddee379a9cb8f1501c6e"
+      }
+    },
+    {
+      "alias": "qwen4-35b-a3b",
+      "appName": "qwen4-model",
+      "gpu": "t4",
+      "repository": "unsloth/Qwen4-35B-A3B-GGUF",
+      "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+      "contextTokens": 131072,
+      "gpuLayers": "auto",
+      "files": [
+        {
+          "fileName": "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+          "sourcePath": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+          "sizeBytes": 23664328800,
+          "sha256": "d37d19099ff3c2eebc58c0bea9e0919fb4a1a4697d61e6081660762489b5f433"
+        },
+        {
+          "fileName": "Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+          "sourcePath": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+          "sizeBytes": 11520258240,
+          "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+        }
+      ],
+      "mtp": {
+        "builtin": true,
+        "draftTokens": 2
+      }
+    }
+  ]
+}
