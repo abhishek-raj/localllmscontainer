@@ -65,7 +65,7 @@ jobs:
     needs: validate
     if: github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: windows-latest
-    timeout-minutes: 180
+    timeout-minutes: 200
     environment: production
     concurrency:
       group: inference-production-deployment
@@ -297,15 +297,16 @@ jobs:
           "Deployed models: $env:GATEWAY_MODELS" >> $env:GITHUB_STEP_SUMMARY
           "MTP speculative decoding: $(if ($env:MTP_ENABLED -eq 'false') { 'disabled' } else { 'enabled' })" >> $env:GITHUB_STEP_SUMMARY
           "Thinking budget: $(if ([string]::IsNullOrWhiteSpace($env:THINKING_BUDGET_TOKENS)) { '8192' } else { $env:THINKING_BUDGET_TOKENS }) tokens (-1 = unlimited)" >> $env:GITHUB_STEP_SUMMARY
-          "GPU layers in VRAM (A100 model): $(if ([string]::IsNullOrWhiteSpace($env:GPU_LAYERS)) { 'from models.json' } else { $env:GPU_LAYERS })" >> $env:GITHUB_STEP_SUMMARY
+          "GPU layers in VRAM (A100 models): $(if ([string]::IsNullOrWhiteSpace($env:GPU_LAYERS)) { 'from models.json' } else { $env:GPU_LAYERS })" >> $env:GITHUB_STEP_SUMMARY
           "Gateway IP allowlist: $(if ([string]::IsNullOrWhiteSpace($env:ALLOWED_CLIENT_IPS)) { 'not set, any address may reach the gateway' } else { 'enforced at ingress' })" >> $env:GITHUB_STEP_SUMMARY
           "Health, local discovery, and rejected-auth checks passed. No inference request was sent." >> $env:GITHUB_STEP_SUMMARY
       - name: Warm each model and verify exact revision health
         if: ${{ !inputs.bootstrap_only }}
-        timeout-minutes: 60
+        # Up to 20 minutes of warmup plus 3 of revision checks for each of up to three models.
+        timeout-minutes: 75
         env:
           GATEWAY_API_KEY: ${{ secrets.GATEWAY_API_KEY }}
-          # Up to the T4 model's 20-minute startup window; warmup returns as soon as a model is ready.
+          # Up to the 20-minute startup window; warmup returns as soon as a model is ready.
           GATEWAY_WARMUP_TIMEOUT_MS: '1200000'
         run: |
           # One model at a time, so only one GPU is waking at once.
@@ -314,7 +315,8 @@ jobs:
             $env:GATEWAY_MODEL = $alias
             node .\scripts\warmup.mjs
             if ($LASTEXITCODE -ne 0) { throw "Warmup of $alias failed; inspect $appName logs" }
-            & .\scripts\verify-model-ready.ps1 -ResourceGroup $env:AZURE_RESOURCE_GROUP -AppName $appName -Revision "$appName--$env:DEPLOYMENT_REVISION"
+            # Health already passed, so the revision only has to report it.
+            & .\scripts\verify-model-ready.ps1 -ResourceGroup $env:AZURE_RESOURCE_GROUP -AppName $appName -Revision "$appName--$env:DEPLOYMENT_REVISION" -TimeoutSeconds 180
             "Model $alias ($appName): authenticated health and the exact deployed revision are healthy." >> $env:GITHUB_STEP_SUMMARY
           }
           "### Model startup verified" >> $env:GITHUB_STEP_SUMMARY

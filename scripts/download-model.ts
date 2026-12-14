@@ -116,17 +116,23 @@ export function parseCatalog(value: unknown): CatalogModel[] {
   const models = value.models.map(parseModel);
   if (models.some((model) => !model)) throw invalid();
   const parsed = models as CatalogModel[];
-  // The share is flat, so every file name must be unique across the whole catalog.
-  const names = parsed.flatMap((model) => [...model.files, ...(model.mtpFile ? [model.mtpFile] : [])])
-    .map((file) => file.fileName);
+  // The share is flat, so one file name may appear in several models (the same weights on
+  // different GPUs) only if every entry describes exactly the same file.
+  const byName = new Map<string, string>();
+  for (const file of parsed.flatMap(modelFiles)) {
+    const identity = JSON.stringify([file.repository, file.revision, file.sourcePath, file.sizeBytes, file.sha256]);
+    if ((byName.get(file.fileName) ?? identity) !== identity) throw invalid();
+    byName.set(file.fileName, identity);
+  }
   const aliases = parsed.map((model) => model.alias);
   const apps = parsed.map((model) => model.appName);
-  if (new Set(names).size !== names.length || new Set(aliases).size !== aliases.length ||
-    new Set(apps).size !== apps.length) {
+  if (new Set(aliases).size !== aliases.length || new Set(apps).size !== apps.length) {
     throw invalid();
   }
   return parsed;
 }
+
+const modelFiles = (model: CatalogModel): ModelFile[] => [...model.files, ...(model.mtpFile ? [model.mtpFile] : [])];
 
 /** Models whose GPU type has a configured workload profile, in catalog order. */
 export function enabledModels(catalog: CatalogModel[], env: NodeJS.ProcessEnv): CatalogModel[] {
@@ -137,8 +143,11 @@ export function enabledModels(catalog: CatalogModel[], env: NodeJS.ProcessEnv): 
   return enabled;
 }
 
+/** Each file once, even when several enabled models share it. */
 export function filesToTransfer(models: CatalogModel[]): ModelFile[] {
-  return models.flatMap((model) => [...model.files, ...(model.mtpFile ? [model.mtpFile] : [])]);
+  const files = new Map<string, ModelFile>();
+  for (const file of models.flatMap(modelFiles)) files.set(file.fileName, file);
+  return [...files.values()];
 }
 
 function azureStore(account: string, key: string, signal: AbortSignal): ModelStore {

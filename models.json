@@ -49,6 +49,33 @@
         "builtin": true,
         "draftTokens": 2
       }
+    },
+    {
+      "alias": "qwen4-35b-a3b-a100",
+      "appName": "qwen4-a100-model",
+      "gpu": "a100",
+      "repository": "unsloth/Qwen4-35B-A3B-GGUF",
+      "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+      "contextTokens": 262144,
+      "gpuLayers": "all",
+      "files": [
+        {
+          "fileName": "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+          "sourcePath": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+          "sizeBytes": 23664328800,
+          "sha256": "d37d19099ff3c2eebc58c0bea9e0919fb4a1a4697d61e6081660762489b5f433"
+        },
+        {
+          "fileName": "Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+          "sourcePath": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+          "sizeBytes": 11520258240,
+          "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+        }
+      ],
+      "mtp": {
+        "builtin": true,
+        "draftTokens": 2
+      }
     }
   ]
 }

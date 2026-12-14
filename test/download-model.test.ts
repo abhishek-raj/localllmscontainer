@@ -144,18 +144,37 @@ test("catalog rejects unsafe, incomplete, and conflicting entries", async () => 
 test("only models whose GPU profile is configured are deployed and downloaded", async () => {
   const catalog = parseCatalog(await readCatalog());
   const aliases = (env: NodeJS.ProcessEnv) => enabledModels(catalog, env).map((model) => model.alias);
-  assert.deepEqual(aliases({ GPU_PROFILE_NAME: "gpu" }), ["qwen3.8-27b"]);
+  assert.deepEqual(aliases({ GPU_PROFILE_NAME: "gpu" }), ["qwen3.8-27b", "qwen4-35b-a3b-a100"]);
   assert.deepEqual(aliases({ T4_GPU_PROFILE_NAME: "t4" }), ["qwen4-35b-a3b"]);
-  assert.deepEqual(aliases({ GPU_PROFILE_NAME: "gpu", T4_GPU_PROFILE_NAME: "t4" }), ["qwen3.8-27b", "qwen4-35b-a3b"]);
+  assert.deepEqual(aliases({ GPU_PROFILE_NAME: "gpu", T4_GPU_PROFILE_NAME: "t4" }),
+    ["qwen3.8-27b", "qwen4-35b-a3b", "qwen4-35b-a3b-a100"]);
   assert.throws(() => enabledModels(catalog, { GPU_PROFILE_NAME: " " }), /at least one model/);
   assert.deepEqual(filesToTransfer(enabledModels(catalog, { T4_GPU_PROFILE_NAME: "t4" })).map((file) => file.fileName), [
     "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
     "Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
   ]);
-  assert.deepEqual(filesToTransfer(enabledModels(catalog, { GPU_PROFILE_NAME: "gpu" })).map((file) => file.fileName), [
+  // Qwen4 on both GPUs shares one copy of its weights.
+  assert.deepEqual(filesToTransfer(enabledModels(catalog, { GPU_PROFILE_NAME: "gpu", T4_GPU_PROFILE_NAME: "t4" }))
+    .map((file) => file.fileName), [
     "Qwen3.8-27B-UD-Q4_K_M.gguf",
     "mtp-Qwen3.8-27B-Q4_0.gguf",
+    "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+    "Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
   ]);
+});
+
+test("catalog runs Qwen4 on the A100 from the same pinned files as the T4", async () => {
+  const [t4, a100] = [await catalogModel(1), await catalogModel(2)];
+  assert.equal(a100.alias, "qwen4-35b-a3b-a100");
+  assert.equal(a100.appName, "qwen4-a100-model");
+  assert.equal(a100.gpu, "a100");
+  assert.equal(a100.gpuLayers, "all");
+  assert.equal(a100.contextTokens, 262144);
+  assert.deepEqual(a100.files, t4.files);
+  assert.equal(a100.mtpDraftTokens, 2);
+  const catalog = clone(await readCatalog());
+  catalog.models[2].files[1].sha256 = "0".repeat(64);
+  assert.throws(() => parseCatalog(catalog), /Invalid models.json/, "same name with different contents");
 });
 
 test("files download from their repository subdirectory into a flat share name", async () => {

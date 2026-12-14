@@ -12,8 +12,8 @@ Coding client --HTTPS/Bearer key--> Public CPU gateway
                                      |
                          HTTPS/separate backend key
                         /                          \
-            qwen3.8-27b on an A100          qwen4-35b-a3b on a T4
-                 (80 GB VRAM)            (16 GB VRAM + system RAM)
+   qwen3.8-27b and qwen4-35b-a3b-a100        qwen4-35b-a3b on a T4
+     on A100s (80 GB VRAM each)           (16 GB VRAM + system RAM)
                         \                          /
                           Azure Files model mount
 ```
@@ -52,7 +52,10 @@ a model is deployed only when the workload profile for its GPU is configured.
   about 1.37 GB).
 - **Qwen4-35B-A3B UD-Q4_K_M (4-bit) on a 16 GB T4** with a 131,072-token context. See
   [Qwen4 on a 16 GB T4](#qwen4-on-a-16-gb-t4) for how a 35 GB model runs there.
-- **MTP speculative decoding** for both models. On by default; it speeds up token
+- **Qwen4-35B-A3B on an A100** too (`qwen4-35b-a3b-a100`), from the same files, with every
+  layer in VRAM and a 262,144-token context. Compare it with the T4 to see what the
+  card itself costs you in speed.
+- **MTP speculative decoding** for every model. On by default; it speeds up token
   generation only. See [Turning MTP on or off](#turning-mtp-speculative-decoding-on-or-off).
 - Workflow-time model transfer from Hugging Face into Azure Files, using bounded
   4 MiB ranges, exact size/SHA-256 verification, and a verified-file cache.
@@ -139,7 +142,7 @@ costs nothing.
 | Three evaluation days | about $156 | about $150 | about $38 | about $33 |
 
 Storage and registry continue at roughly **$8 a month** even when nothing runs:
-Azure Files holds both models' ~53 GB of weights at $0.06/GB per month (about $3.18;
+Azure Files holds the ~53 GB of weights (Qwen4's files are shared by both its apps) at $0.06/GB per month (about $3.18;
 about $1.07 for Qwen3.8 alone), and the Basic registry costs $0.1666 a day (about $5.07).
 
 **The free monthly grant may not reach you.** Azure documents a grant per
@@ -374,7 +377,7 @@ a small `/bin/sh` wrapper, so the image must keep the official `/app/llama-serve
 **Qwen4 needs a build from 3 December 2026 or later** (ggml-org/llama.cpp#33626 added
 its architecture). Earlier images fail to load it. Build b13258,
 `ghcr.io/ggml-org/llama.cpp@sha256:9fc5d9d600536164b454a6594d0444b5264c7fadf97950df5023e78455419f01`,
-supports both models. One image serves every model app, so updating it for Qwen4 also
+supports all three models. One image serves every model app, so updating it for Qwen4 also
 updates the runtime Qwen3.8 uses.
 
 ### 3. Set distinct secrets and deploy the apps
@@ -403,7 +406,8 @@ az deployment group create --resource-group $rg --parameters .\infra\main.bicepp
 ```
 
 The main template creates `qwen-gateway` plus one app per enabled model:
-`qwen-model` (Qwen3.8, A100) and `qwen4-model` (Qwen4, T4). If resources
+`qwen-model` (Qwen3.8, A100), `qwen4-model` (Qwen4, T4), and `qwen4-a100-model`
+(Qwen4, A100). If resources
 already have those names, inspect them first; applying this template updates their
 configuration. Removing a model's GPU profile variable stops deploying it but does
 not delete an app created earlier; delete that app yourself. The template **does not**
@@ -444,7 +448,7 @@ $base = 'https://<gateway-domain>'
 $headers = @{ Authorization = "Bearer $env:GATEWAY_API_KEY" }
 Invoke-RestMethod "$base/v1/models" -Headers $headers
 $env:GATEWAY_BASE_URL = "$base/v1"
-$env:GATEWAY_MODEL = 'qwen3.8-27b'   # or 'qwen4-35b-a3b'
+$env:GATEWAY_MODEL = 'qwen3.8-27b'   # or 'qwen4-35b-a3b' (T4) or 'qwen4-35b-a3b-a100'
 node .\scripts\warmup.mjs
 if ($LASTEXITCODE -ne 0) { throw 'Model warmup failed; inspect logs before sending inference' }
 $body = @{
@@ -456,7 +460,7 @@ Invoke-RestMethod "$base/v1/chat/completions" -Method Post -Headers $headers -Co
 ```
 
 Your coding client uses base URL `https://<gateway-domain>/v1`, the **gateway**
-key, and model `qwen3.8-27b` or `qwen4-35b-a3b`. In VS Code, add both to the same
+key, and model `qwen3.8-27b`, `qwen4-35b-a3b`, or `qwen4-35b-a3b-a100`. In VS Code, add them to the same
 custom endpoint provider as separate models with the same URL and key; each has its
 own context window (262,144 and 131,072). Never configure a client with the backend key.
 
@@ -535,7 +539,7 @@ to create the AcrPull role assignment**, in addition to Contributor. Azure login
 OIDC trust, initial role grants, the resource group, and the Container Apps
 environment must already exist; a workflow cannot grant itself these permissions.
 The main template manages apps called `qwen-gateway`, `qwen-model`, and
-`qwen4-model`; it will overwrite settings on existing apps with these names.
+`qwen4-model`, and `qwen4-a100-model`; it will overwrite settings on existing apps with these names.
 Review changes before approval, including any portal-configured IP restrictions
 that aren't represented in the template.
 
@@ -587,12 +591,12 @@ Add these **environment variables** (not secrets):
 | `ACA_ENVIRONMENT` | Existing Container Apps environment name |
 | `ACR_NAME` | Registry name, without `.azurecr.io` |
 | `STORAGE_ACCOUNT_NAME` | Globally unique model storage account name: 3-24 lowercase letters/digits |
-| `GPU_PROFILE_NAME` | Existing profile name whose type is `Consumption-GPU-NC24-A100`; deploys Qwen3.8-27B. Leave unset to skip it |
+| `GPU_PROFILE_NAME` | Existing profile name whose type is `Consumption-GPU-NC24-A100`; deploys Qwen3.8-27B and Qwen4 on the A100 (two A100 apps, so two units of A100 quota if both run at once). Leave unset to skip them |
 | `T4_GPU_PROFILE_NAME` | Existing profile name whose type is `Consumption-GPU-NC8as-T4`; deploys Qwen4-35B-A3B. Leave unset to skip it |
 | `MODEL_IMAGE` | `ghcr.io/ggml-org/llama.cpp@sha256:<64-character-digest>` for the CUDA server; build b13258 or later for Qwen4 |
 | `MTP_ENABLED` | Optional. `true` (default when unset) or `false`; the MTP setting each deployment applies to every model |
 | `THINKING_BUDGET_TOKENS` | Optional. Thinking-token cap each deployment applies: `8192` when unset, `-1` for unlimited |
-| `GPU_LAYERS` | Optional. Layers of the **A100** model kept in VRAM: `models.json` value (`all`) when unset, `auto`, or an exact count for smaller-GPU testing |
+| `GPU_LAYERS` | Optional. Layers of **both A100** models kept in VRAM: `models.json` value (`all`) when unset, `auto`, or an exact count for smaller-GPU testing. Use `az containerapp update` to change one app only |
 | `ALLOWED_CLIENT_IPS` | Optional. Comma-separated CIDR allowlist for the gateway; unset means any address may reach it |
 
 Add these **environment secrets**:
@@ -695,7 +699,7 @@ succeeds only after backend health responds successfully and the **exact deploye
 model revision** is active, reports `Healthy`, and has a running replica.
 `latestReadyRevisionName` alone is not sufficient: Azure can populate it before
 the model has loaded. Warmup waits up to 20 minutes per model and revision polling
-up to nine; the combined step has a 60-minute hard limit.
+up to three; the combined step has a 75-minute hard limit.
 
 The Actions summary contains both image digests but not the gateway base URL or
 keys, because run summaries are publicly readable in public repositories. Get
@@ -769,9 +773,9 @@ failure stopped them.
 
 `maxReplicas: 1` on each model app is the single most valuable control, but it caps
 the **rate** of spending, not the total. It guarantees only one replica per model
-can ever run, so a leaked key cannot scale a GPU out. A key used continuously on the
-A100 model still costs roughly **$6.35 an hour, about $4,600 a month**; keeping both
-models busy adds the T4's $1.56, about **$7.91 an hour**. The 600-second cooldown keeps
+can ever run, so a leaked key cannot scale a GPU out. A key used continuously on one
+A100 model still costs roughly **$6.35 an hour, about $4,600 a month**; keeping all three
+models busy costs about **$14.26 an hour** (two A100s and the T4). The 600-second cooldown keeps
 each GPU billable for ten minutes after its last request. The rate limit of 30 requests
 a minute and three concurrent requests per model barely slow this down, because one
 long streaming request already keeps a GPU fully busy. Deploying only the model you
@@ -801,7 +805,7 @@ Also worth doing:
   idle minutes at the full active rate.
 - **Stop a model when you are done evaluating**:
   `az containerapp update --name qwen-model --resource-group $rg --min-replicas 0 --max-replicas 0`
-  (or `--name qwen4-model`) blocks that model's inference while keeping the deployment.
+  (or `qwen4-model`, `qwen4-a100-model`) blocks that model's inference while keeping the deployment.
   Set `--max-replicas 1` to resume.
 - **Rotate both keys** on any suspicion of exposure, and check the gateway logs for
   `inference_complete` entries you did not cause. Each entry names its `model`.
@@ -845,13 +849,13 @@ Things to keep in mind:
   on `qwen4-model`; too few layers in RAM fails at startup with an out-of-memory error.
 - **Cold starts read ~35 GB** from Azure Files, about twice Qwen3.8's. A standard
   share without large file shares is limited to roughly 60 MiB/s, which puts a full
-  read near ten minutes, so the T4 app's startup probe allows 20 minutes instead of
-  the A100's 10. Enabling large file shares on the storage account raises that limit;
+  read near ten minutes, so every GPU app's startup probe allows 20 minutes.
+  Enabling large file shares on the storage account raises that limit;
   it costs nothing extra but cannot be turned off again.
 
-### Testing a smaller GPU with the A100 model
+### Testing a smaller GPU with the A100 models
 
-For Qwen3.8 on the A100, `GPU_LAYERS` maps to llama.cpp's
+For the A100 apps, `GPU_LAYERS` maps to llama.cpp's
 `LLAMA_ARG_N_GPU_LAYERS`: `all` (default), `auto`, or an exact count. Layers beyond
 that count run on the CPU, so VRAM use falls roughly in proportion.
 
@@ -877,7 +881,7 @@ Current llama.cpp ignores per-request speculative settings, so the gateway canno
 switch MTP per request.
 
 Flip it for one model without running the workflow, rebuilding, or re-downloading
-anything (use `--name qwen4-model` for Qwen4):
+anything (use `--name qwen4-model` or `qwen4-a100-model` for Qwen4):
 
 ```powershell
 az containerapp update --name qwen-model --resource-group $rg --set-env-vars MTP_ENABLED=false

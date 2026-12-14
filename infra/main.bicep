@@ -35,7 +35,7 @@ param thinkingBudgetTokens int = 8192
 @maxValue(32768)
 param maxOutputTokens int = 32768
 
-@description('Overrides the A100 model\'s layers kept in VRAM: "all", "auto", or an exact count. Lower counts spill layers to CPU, which approximates a smaller GPU for capacity testing. Empty uses models.json. T4 models always use their catalog value, because llama.cpp must fit them automatically.')
+@description('Overrides every A100 model\'s layers kept in VRAM: "all", "auto", or an exact count. Lower counts spill layers to CPU, which approximates a smaller GPU for capacity testing. Empty uses models.json. T4 models always use their catalog value, because llama.cpp must fit them automatically.')
 param gpuLayers string = ''
 
 @description('Optional CIDR allowlist for the public gateway, for example ["203.0.113.4/32"]. Empty means any address may reach the gateway and only the API key stands between the internet and the GPU.')
@@ -64,9 +64,9 @@ resource pullIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-
 }
 
 // A GPU container must request its whole workload profile. The startup probe allows 60 checks, so
-// the period sets the load window: the T4 model reads ~35 GB from Azure Files and gets 20 minutes.
+// the period sets the load window: 20 minutes covers Qwen4's ~35 GB read from Azure Files on either GPU.
 var gpuSizes = {
-  a100: { profile: gpuWorkloadProfileName, cpu: 24, memory: '220Gi', startupPeriodSeconds: 10 }
+  a100: { profile: gpuWorkloadProfileName, cpu: 24, memory: '220Gi', startupPeriodSeconds: 20 }
   t4: { profile: t4WorkloadProfileName, cpu: 8, memory: '56Gi', startupPeriodSeconds: 20 }
 }
 // A model is deployed only when the workload profile for its GPU is configured.
